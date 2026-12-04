@@ -1,0 +1,6 @@
+.env
+keys.md
+*.session
+*.session-journal
+__pycache__/
+venv/
