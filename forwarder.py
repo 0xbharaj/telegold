@@ -2,10 +2,12 @@ import asyncio
 import getpass
 import os
 import re
+import sys
 import qrcode
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, utils
 from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.types import MessageMediaWebPage
 
 load_dotenv()
@@ -26,6 +28,7 @@ API_HASH = os.getenv("API_HASH", "").strip()
 SOURCE_CHANNEL = parse_channel(os.getenv("SOURCE_CHANNEL", ""))
 DESTINATION_CHANNEL = parse_channel(os.getenv("DESTINATION_CHANNEL", ""))
 SESSION_NAME = os.getenv("SESSION_NAME", "forwarder_session").strip() or "forwarder_session"
+SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
 # 2. Filtering Rules (case-insensitive whole-word matching)
 REQUIRED_KEYWORDS: list[str] = []  # Leave empty to allow all; e.g., ["breaking", "alert"]
@@ -45,12 +48,16 @@ REMOVE_ALL_MENTIONS = False
 STRIP_MARKDOWN_LINKS = False  # Converts [text](url) -> text
 
 
+def _api_credential_errors() -> list[str]:
+    """Return any configuration errors for API_ID and API_HASH."""
+    if API_ID <= 0 or not API_HASH or API_HASH == "your_api_hash_here":
+        return ["API_ID and API_HASH must be set to valid Telegram API credentials in .env."]
+    return []
+
+
 def validate_config() -> None:
     """Validate required environment configuration before connecting to Telegram."""
-    errors: list[str] = []
-
-    if API_ID <= 0 or not API_HASH or API_HASH == "your_api_hash_here":
-        errors.append("API_ID and API_HASH must be set to valid Telegram API credentials in .env.")
+    errors = _api_credential_errors()
 
     if not SOURCE_CHANNEL or SOURCE_CHANNEL == "channel_a_username":
         errors.append("SOURCE_CHANNEL must be set in .env (username or -100... numeric ID).")
@@ -63,6 +70,13 @@ def validate_config() -> None:
 
     if errors:
         raise SystemExit("Configuration error:\n- " + "\n- ".join(errors))
+
+
+def build_session() -> StringSession | str:
+    """Return a StringSession when SESSION_STRING is set, otherwise the local session name."""
+    if SESSION_STRING:
+        return StringSession(SESSION_STRING)
+    return SESSION_NAME
 
 
 def _matches_keyword(text: str, keyword: str) -> bool:
@@ -217,11 +231,23 @@ async def login_with_phone(client: TelegramClient) -> None:
         await _sign_in_2fa(client)
 
 
-async def ensure_authorized(client: TelegramClient) -> None:
+async def ensure_authorized(client: TelegramClient, allow_interactive: bool = True) -> None:
     """Connect the client and run interactive QR or phone login if not yet authorized."""
     await client.connect()
     if await client.is_user_authorized():
         return
+
+    if SESSION_STRING and not allow_interactive:
+        raise SystemExit(
+            "SESSION_STRING is invalid or revoked. Generate a new one with: "
+            "python forwarder.py --generate-session"
+        )
+
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            "Telegram session is not authorized and no interactive terminal is available. "
+            "Set SESSION_STRING in your environment variables."
+        )
 
     choice = input(
         "Choose login method — [1] QR Code (recommended, scan in Telegram app) or [2] Phone code [1]: "
@@ -232,12 +258,47 @@ async def ensure_authorized(client: TelegramClient) -> None:
         await login_with_qr(client)
 
 
+def export_session() -> None:
+    """Export an existing local SQLite session file as a Telethon StringSession."""
+    sqlite_session = SQLiteSession(SESSION_NAME)
+    try:
+        session_string = StringSession.save(sqlite_session)
+    finally:
+        sqlite_session.close()
+
+    if not session_string:
+        raise SystemExit(
+            f"No authorized local session found in '{SESSION_NAME}.session'. "
+            "Run 'python forwarder.py --generate-session' to sign in and create a SESSION_STRING."
+        )
+
+    print("SESSION_STRING (keep this secret; do not run local and Render simultaneously with it):")
+    print(session_string)
+
+
+async def generate_session() -> None:
+    """Interactively sign in with a fresh StringSession and print it for headless deploys."""
+    errors = _api_credential_errors()
+    if errors:
+        raise SystemExit("Configuration error:\n- " + "\n- ".join(errors))
+
+    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    try:
+        await ensure_authorized(client, allow_interactive=True)
+        me = await client.get_me()
+        print(f"\nSigned in as {utils.get_display_name(me)}")
+        print("SESSION_STRING (add this to Render Environment Variables; keep it secret):")
+        print(client.session.save())
+    finally:
+        await client.disconnect()
+
+
 async def main() -> None:
     """Initialize TelegramClient inside the active event loop and run until disconnected."""
     validate_config()
 
-    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
-    await ensure_authorized(client)
+    client = TelegramClient(build_session(), API_ID, API_HASH)
+    await ensure_authorized(client, allow_interactive=not bool(SESSION_STRING))
 
     me = await client.get_me()
     print(f"Signed in as {utils.get_display_name(me)}", flush=True)
@@ -258,4 +319,9 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if "--export-session" in sys.argv[1:]:
+        export_session()
+    elif "--generate-session" in sys.argv[1:]:
+        asyncio.run(generate_session())
+    else:
+        asyncio.run(main())
