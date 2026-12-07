@@ -43,13 +43,13 @@ SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 REQUIRED_KEYWORDS: list[str] = []  # Leave empty to allow all; e.g., ["breaking", "alert"]
 BLOCKED_KEYWORDS: list[str] = []  # e.g., ["sponsored", "giveaway"]
 
-# 3. Media Rules (Text signals only: block screenshots, GIFs, albums, and other media)
-ALLOW_PHOTOS = False
+# 3. Media Rules (Allow text signals and auto-cropped photos/albums; block GIFs, videos, stickers, and other media)
+ALLOW_PHOTOS = True
 ALLOW_GIFS = False
 ALLOW_VIDEOS = False
 ALLOW_STICKERS = False
 ALLOW_OTHER_MEDIA = False
-ALLOW_ALBUMS = False
+ALLOW_ALBUMS = True
 
 # Automatic Photo Cropping (fraction 0.0 to 0.45 trimmed from each edge when photos are allowed)
 AUTO_CROP_PHOTOS = True
