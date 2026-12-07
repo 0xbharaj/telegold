@@ -1,14 +1,23 @@
 import asyncio
 import getpass
+import io
 import os
 import re
 import sys
 import qrcode
 from dotenv import load_dotenv
+from PIL import Image, ImageOps
 from telethon import TelegramClient, events, utils
 from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 from telethon.sessions import SQLiteSession, StringSession
-from telethon.tl.types import MessageMediaWebPage
+from telethon.tl.types import (
+    DocumentAttributeAnimated,
+    DocumentAttributeSticker,
+    DocumentAttributeVideo,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+    MessageMediaWebPage,
+)
 
 load_dotenv()
 
@@ -34,15 +43,37 @@ SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 REQUIRED_KEYWORDS: list[str] = []  # Leave empty to allow all; e.g., ["breaking", "alert"]
 BLOCKED_KEYWORDS: list[str] = []  # e.g., ["sponsored", "giveaway"]
 
-# 3. Text Replacements (case-insensitive match -> replacement; longest patterns first)
+# 3. Media Rules (Text signals only: block screenshots, GIFs, albums, and other media)
+ALLOW_PHOTOS = False
+ALLOW_GIFS = False
+ALLOW_VIDEOS = False
+ALLOW_STICKERS = False
+ALLOW_OTHER_MEDIA = False
+ALLOW_ALBUMS = False
+
+# Automatic Photo Cropping (fraction 0.0 to 0.45 trimmed from each edge when photos are allowed)
+AUTO_CROP_PHOTOS = True
+CROP_TOP_PCT = 0.08     # Trim top 8% (status bar / top header / watermark)
+CROP_BOTTOM_PCT = 0.12  # Trim bottom 12% (bottom watermark / handle / nav bar)
+CROP_LEFT_PCT = 0.0
+CROP_RIGHT_PCT = 0.0
+
+# 4. Text Replacements (case-insensitive match -> replacement; longest patterns first)
 REPLACEMENTS: dict[str, str] = {
     "https://t.me/xaudxbfx": "",
     "http://t.me/xaudxbfx": "",
     "t.me/xaudxbfx": "",
-    "@xaudxbfx": "",
+    "https://t.me/xaudxb": "https://t.me/WWTreasureHunt",
+    "http://t.me/xaudxb": "https://t.me/WWTreasureHunt",
+    "t.me/xaudxb": "t.me/WWTreasureHunt",
+    "@xaudxbfx": "@WWTreasureHunt",
+    "@xaudxb": "@WWTreasureHunt",
+    "xaudxbfx": "WWTreasureHunt",
+    "xaudxb": "WWTreasureHunt",
+    "xau dxb": "WWTreasureHunt",
 }
 
-# 4. Regex Cleanup Toggles
+# 5. Regex Cleanup Toggles
 REMOVE_ALL_LINKS = False
 REMOVE_ALL_MENTIONS = False
 STRIP_MARKDOWN_LINKS = False  # Converts [text](url) -> text
@@ -99,6 +130,9 @@ def clean_text(text: str | None) -> str:
     if not text:
         return ""
 
+    # Unwrap markdown links pointing to the source channel before stripping its URL
+    text = re.sub(r"\[([^\]]+)\]\([^)]*xaudxbfx[^)]*\)", r"\1", text, flags=re.IGNORECASE)
+
     for old, new in REPLACEMENTS.items():
         text = re.sub(re.escape(old), lambda _: new, text, flags=re.IGNORECASE)
 
@@ -112,6 +146,81 @@ def clean_text(text: str | None) -> str:
         text = re.sub(r"@\w+", "", text)
 
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def classify_media(media) -> str | None:
+    """Classify Telethon message.media into 'photo', 'gif', 'sticker', 'video', 'other', or None."""
+    if media is None or isinstance(media, MessageMediaWebPage):
+        return None
+
+    if isinstance(media, MessageMediaPhoto):
+        return "photo"
+
+    if isinstance(media, MessageMediaDocument):
+        doc = getattr(media, "document", None)
+        attrs = getattr(doc, "attributes", None) or []
+        mime = (getattr(doc, "mime_type", "") or "").lower()
+
+        if any(isinstance(attr, DocumentAttributeAnimated) for attr in attrs) or mime == "image/gif":
+            return "gif"
+        if any(isinstance(attr, DocumentAttributeSticker) for attr in attrs):
+            return "sticker"
+        if mime.startswith("image/"):
+            return "photo"
+        if any(isinstance(attr, DocumentAttributeVideo) for attr in attrs) or mime.startswith("video/"):
+            return "video"
+        return "other"
+
+    return "other"
+
+
+def is_media_allowed(media_kind: str | None) -> bool:
+    """Return True if the classified media kind is allowed to be forwarded."""
+    if media_kind is None:
+        return True
+    allowed_map = {
+        "photo": ALLOW_PHOTOS,
+        "gif": ALLOW_GIFS,
+        "video": ALLOW_VIDEOS,
+        "sticker": ALLOW_STICKERS,
+        "other": ALLOW_OTHER_MEDIA,
+    }
+    return allowed_map.get(media_kind, ALLOW_OTHER_MEDIA)
+
+
+def crop_image_bytes(image_bytes: bytes) -> io.BytesIO:
+    """Crop percentage margins off an image in memory and return a JPEG BytesIO buffer."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        width, height = img.size
+
+        left = int(round(width * CROP_LEFT_PCT))
+        top = int(round(height * CROP_TOP_PCT))
+        right = width - int(round(width * CROP_RIGHT_PCT))
+        bottom = height - int(round(height * CROP_BOTTOM_PCT))
+
+        if right <= left or bottom <= top:
+            raise ValueError(
+                f"Invalid crop bounds ({left}, {top}, {right}, {bottom}) for image size {width}x{height}."
+            )
+
+        cropped = img.crop((left, top, right, bottom))
+        if cropped.mode != "RGB":
+            cropped = cropped.convert("RGB")
+
+        out = io.BytesIO()
+        cropped.save(out, format="JPEG", quality=92)
+        out.name = "image.jpg"
+        out.seek(0)
+        return out
+
+
+async def prepare_photo_file(client: TelegramClient, message) -> io.BytesIO:
+    """Download a photo message into memory and return its cropped JPEG buffer."""
+    raw_bytes = await client.download_media(message, file=bytes)
+    if not raw_bytes:
+        raise ValueError("Failed to download photo media for cropping")
+    return await asyncio.to_thread(crop_image_bytes, raw_bytes)
 
 
 async def resolve_channel(client: TelegramClient, channel: int | str):
@@ -129,6 +238,14 @@ def register_handlers(client: TelegramClient, source_entity, dest_entity):
     @client.on(events.Album(chats=source_entity))
     async def album_handler(event):
         """Handle multi-photo/video albums as a single grouped post."""
+        if not ALLOW_ALBUMS:
+            print(f"Skipped album {event.grouped_id} (albums blocked)", flush=True)
+            return
+
+        if not all(is_media_allowed(classify_media(getattr(m, "media", None))) for m in event.messages):
+            print(f"Skipped album {event.grouped_id} (media blocked)", flush=True)
+            return
+
         if not passes_filters(event.raw_text):
             print(f"Skipped album {event.grouped_id} (filtered)", flush=True)
             return
@@ -136,9 +253,16 @@ def register_handlers(client: TelegramClient, source_entity, dest_entity):
         modified_caption = clean_text(event.text)
 
         try:
+            files_to_send = []
+            for m in event.messages:
+                if classify_media(getattr(m, "media", None)) == "photo" and AUTO_CROP_PHOTOS:
+                    files_to_send.append(await prepare_photo_file(client, m))
+                else:
+                    files_to_send.append(m)
+
             await client.send_file(
                 dest_entity,
-                file=event.messages,
+                file=files_to_send,
                 caption=modified_caption,
             )
             print(f"Reposted album {event.grouped_id} ({len(event.messages)} items)", flush=True)
@@ -152,20 +276,28 @@ def register_handlers(client: TelegramClient, source_entity, dest_entity):
         if event.message.grouped_id:
             return
 
+        media_kind = classify_media(event.message.media)
+        if not is_media_allowed(media_kind):
+            print(f"Skipped message {event.message.id} ({media_kind} blocked)", flush=True)
+            return
+
         if not passes_filters(event.raw_text):
             print(f"Skipped message {event.message.id} (filtered)", flush=True)
             return
 
         modified_text = clean_text(event.message.text)
 
-        # Link previews arrive as MessageMediaWebPage, which cannot be passed to file=
-        media = None if isinstance(event.message.media, MessageMediaWebPage) else event.message.media
+        # Link previews arrive as MessageMediaWebPage (classified as None), not a file
+        media = None if media_kind is None else event.message.media
 
         # Skip if nothing remains to send
         if not modified_text and not media:
             return
 
         try:
+            if media_kind == "photo" and AUTO_CROP_PHOTOS:
+                media = await prepare_photo_file(client, event.message)
+
             await client.send_message(
                 dest_entity,
                 message=modified_text,
